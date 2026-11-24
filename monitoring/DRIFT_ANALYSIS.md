@@ -49,6 +49,22 @@ Al correr el pipeline actual sobre ambos lotes se observa un desplazamiento dire
 - **Tasa de churn predicha (`Yes`)**: sube de **39.54%** a **69.80%** (+30.26 pp).
 - **Clientes en riesgo `HIGH` (>= 0.60)**: pasa de **30.97%** a **60.92%**.
 
+Evidently confirma este **Prediction Drift** (`monitoring/reports/prediction_drift_report.html`):
+
+| Salida del modelo | Test | Score | Umbral | Drift |
+|---|---|---|---|---|
+| `predicted_probability` | Wasserstein normalizada | 0.7642 | 0.10 | Sí |
+| `predicted_churn` | Jensen-Shannon | 0.2167 | 0.10 | Sí |
+
+El drift en las salidas es más fuerte que el de cualquier variable de entrada por separado (máximo 0.49 en `MonthlyCharges`). Las variables que cambiaron (`tenure` baja, `Contract = Month-to-month`, `InternetService = Fiber optic`, sin `OnlineSecurity` ni `TechSupport`) son justamente las que el modelo asocia a mayor riesgo, y sus efectos se suman. Por eso el Prediction Drift es la señal más relevante para el negocio: si se mantuviera el umbral de 0.5, el equipo de retención recibiría casi el doble de casos.
+
+### Verificación con tráfico servido por la API
+
+Se enviaron 500 filas del lote de producción a `/predict` (`monitoring/simulate_traffic.py`, 3% de payloads inválidos) y se analizó el log JSONL de predicciones servidas (`--current monitoring/prediction_logs/predictions.jsonl`):
+- 489 predicciones válidas y 11 rechazos `422`, sin errores `5xx`; latencia p95 de `/predict` de ~6 ms.
+- Tasa de churn servida de **68.7%** y probabilidad media de **0.636**, consistentes con el análisis offline (69.8% y 0.635).
+- Prediction Drift detectado. A nivel de features, 8 de 19 variables muestran drift. Con 489 filas no se alcanza el 50% que Evidently usa para declarar *dataset drift*, aunque el patrón es el mismo. Esto muestra que el veredicto agregado depende del tamaño del lote, y que conviene mirar las variables y las salidas del modelo, no solo el flag global.
+
 Existen dos escenarios técnicos a distinguir:
 1. Si la suba de `MonthlyCharges` (de 68.17 a 80.30) se debe a un **ajuste tarifario/inflacionario nominal**, el `StandardScaler` entrenado con la media histórica va a empujar artificialmente las probabilidades hacia arriba y generar **más falsos positivos**.
 2. Si el cambio responde a una **campaña comercial real** que captó clientes más volátiles (fibra óptica con contrato mensual y sin soporte), entonces el mayor riesgo predicho es consistente con las relaciones aprendidas en entrenamiento.
@@ -58,6 +74,7 @@ Existen dos escenarios técnicos a distinguir:
 Detectar Data Drift **no implica reentrenar automáticamente**. El drift muestra que cambió la distribución de entrada $P(X)$, pero sin la etiqueta real (`Churn`) del nuevo período todavía no sabemos si empeoró la capacidad predictiva ni si cambió la relación entre las variables y el abandono.
 
 Pasos propuestos:
+0. **Vigilar el Prediction Drift en operación**: seguir `churn_rate` y `mean_probability` en `GET /metrics` y en `log_analyzer`. Hoy están en ~0.69 y ~0.64, contra 0.40 y 0.42 de referencia.
 1. **Investigar con negocio**: confirmar si el aumento de `MonthlyCharges` es por actualización de precios o por cambio en el mix de planes vendidos.
 2. **Medir performance real cuando cierren las etiquetas**: cruzar las predicciones logueadas (usando `request_id`) contra las bajas reales del período para evaluar `Recall`, `Precision` y `ROC-AUC`.
 3. **Recalibrar antes de reentrenar**: si el ranking del modelo (`ROC-AUC`) sigue siendo bueno pero el volumen de casos `HIGH` supera la capacidad del equipo de retención, ajustar los puntos de corte de `RISK_THRESHOLDS` o recalibrar probabilidades.

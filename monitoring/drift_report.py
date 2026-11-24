@@ -2,8 +2,16 @@
 Generación de reporte de Data Drift y Prediction Drift comparando el dataset
 histórico de referencia contra el lote de producción (`customer_churn_current.csv`).
 
+- Data Drift: `DataDriftPreset` de Evidently sobre las 19 features de entrada.
+- Prediction Drift: `ColumnDriftMetric` sobre la probabilidad y la clase que
+  predice el modelo para cada lote (no requiere etiquetas reales).
+
+El lote actual puede ser un CSV o el JSONL que escribe la API cuando se define
+`PREDICTION_LOG_PATH` (predicciones realmente servidas).
+
 Uso:
     python -m monitoring.drift_report
+    python -m monitoring.drift_report --current monitoring/prediction_logs/predictions.jsonl
 """
 import argparse
 import json
@@ -24,6 +32,16 @@ from src.inference.predict import predict_df
 
 DEFAULT_CURRENT_PATH = ROOT_DIR / "data" / "production" / "customer_churn_current.csv"
 DEFAULT_OUTPUT_DIR = ROOT_DIR / "monitoring" / "reports"
+
+
+def load_batch(path: Path) -> pd.DataFrame:
+    """Lee un lote desde CSV o desde el log JSONL de predicciones de la API."""
+    if path.suffix == ".jsonl":
+        df = pd.read_json(path, lines=True)
+        if df.empty:
+            raise ValueError(f"El log de predicciones {path} está vacío")
+        return df
+    return pd.read_csv(path)
 
 
 def prepare_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -146,6 +164,52 @@ def generate_evidently_report(
     }
 
 
+PREDICTION_COLUMNS = ["predicted_probability", "predicted_churn"]
+
+
+def generate_prediction_drift_report(
+    ref_scored: pd.DataFrame,
+    cur_scored: pd.DataFrame,
+    output_dir: Path,
+) -> dict[str, Any]:
+    """Compara las salidas del modelo entre ambos lotes (Prediction Drift)."""
+    from evidently.metrics import ColumnDriftMetric
+    from evidently.report import Report
+
+    report = Report(
+        metrics=[ColumnDriftMetric(column_name=col) for col in PREDICTION_COLUMNS]
+    )
+    report.run(
+        reference_data=ref_scored[PREDICTION_COLUMNS],
+        current_data=cur_scored[PREDICTION_COLUMNS],
+    )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    html_path = output_dir / "prediction_drift_report.html"
+    report.save_html(str(html_path))
+
+    columns = {}
+    for metric in report.as_dict().get("metrics", []):
+        result = metric.get("result", {})
+        columns[result["column_name"]] = {
+            "stattest_name": result.get("stattest_name"),
+            "stattest_threshold": result.get("stattest_threshold"),
+            "drift_score": round(float(result.get("drift_score", 0.0)), 6),
+            "drift_detected": bool(result.get("drift_detected", False)),
+        }
+
+    try:
+        rel_html = str(html_path.relative_to(ROOT_DIR))
+    except ValueError:
+        rel_html = str(html_path)
+
+    return {
+        "html_report": rel_html,
+        "prediction_drift": any(c["drift_detected"] for c in columns.values()),
+        "columns": columns,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Ejecuta el análisis de Data Drift con Evidently."
@@ -170,8 +234,8 @@ def main():
     )
     args = parser.parse_args()
 
-    ref_raw = pd.read_csv(args.reference)
-    cur_raw = pd.read_csv(args.current)
+    ref_raw = load_batch(args.reference)
+    cur_raw = load_batch(args.current)
 
     ref_features = prepare_features(ref_raw)
     cur_features = prepare_features(cur_raw)
@@ -183,13 +247,19 @@ def main():
     evidently_summary = generate_evidently_report(
         ref_features, cur_features, args.output_dir
     )
+    prediction_summary = generate_prediction_drift_report(
+        ref_scored, cur_scored, args.output_dir
+    )
     shift_summary = compute_feature_shift_summary(ref_scored, cur_scored)
 
     full_summary = {
         "model_name": artifact.model_name,
         "model_version": artifact.model_version,
         "run_id": artifact.run_id,
+        "reference_path": str(args.reference),
+        "current_path": str(args.current),
         "evidently": evidently_summary,
+        "prediction_drift": prediction_summary,
         "distributions": shift_summary,
     }
 
@@ -202,6 +272,10 @@ def main():
     print(
         f"Dataset Drift detectado: {evidently_summary['dataset_drift']} "
         f"({evidently_summary['drifted_columns_count']}/{len(FEATURE_COLUMNS)} features)"
+    )
+    print(
+        f"Prediction Drift detectado: {prediction_summary['prediction_drift']} "
+        f"(reporte: {prediction_summary['html_report']})"
     )
 
 

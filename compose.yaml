@@ -13,6 +13,11 @@ services:
       MODEL_NAME: ${MODEL_NAME:-customer-churn-classifier}
       MODEL_VERSION: ${MODEL_VERSION:-1}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Log JSONL de predicciones servidas, insumo para el análisis de drift.
+      # Dejar vacío (PREDICTION_LOG_PATH=) para desactivarlo.
+      PREDICTION_LOG_PATH: ${PREDICTION_LOG_PATH-/app/monitoring/prediction_logs/predictions.jsonl}
+    volumes:
+      - ./monitoring/prediction_logs:/app/monitoring/prediction_logs:z
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
       interval: 30s

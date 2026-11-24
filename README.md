@@ -13,15 +13,19 @@ customer-churn-ml/
 │   ├── schemas.py           # contratos de entrada y salida con Pydantic
 │   ├── model_loader.py      # carga del artefacto y metadata del modelo
 │   ├── inference.py         # armado de DataFrame y ejecución del pipeline
-│   └── logging_config.py    # formato JSON para logs operativos y de inferencia
+│   ├── logging_config.py    # formato JSON para logs operativos y de inferencia
+│   └── monitoring.py        # métricas en memoria (/metrics) y log JSONL de predicciones
 ├── data/                    # raw, processed y production (no se suben CSV a git)
 ├── examples/                # payloads de prueba válido e inválido para /predict
 ├── models/
 │   ├── churn_pipeline.joblib
 │   └── model_metadata.json
 ├── monitoring/
-│   ├── drift_report.py      # comparación de drift entre histórico y producción con Evidently
+│   ├── drift_report.py      # Data Drift + Prediction Drift con Evidently
+│   ├── log_analyzer.py      # resumen de logs y alertas (errores, latencia, reinicios)
+│   ├── simulate_traffic.py  # envía el lote de producción a /predict
 │   ├── DRIFT_ANALYSIS.md    # análisis de variables con drift e impacto en el modelo
+│   ├── prediction_logs/     # JSONL de predicciones servidas (no se versiona)
 │   └── reports/
 ├── notebooks/               # EDA exploratorio
 ├── scripts/run_experiments.sh
@@ -97,7 +101,9 @@ La suite en `tests/` cubre:
 - Carga del artefacto del modelo y su metadata (`test_model_loader.py`).
 - Inferencia, rangos de probabilidad y umbrales de `risk_level` (`test_predictor.py`).
 - Endpoints `GET /health`, `POST /predict`, documentación OpenAPI `/docs` y rechazo `422` ante payloads inválidos (`test_api.py`).
-- Preparación de datos y resumen para monitoreo (`test_monitoring.py`).
+- Preparación de datos, lectura del log JSONL y Prediction Drift (`test_monitoring.py`).
+- Endpoint `/metrics`, contadores de errores/latencia y log de predicciones (`test_service_metrics.py`).
+- Parseo de logs y reglas de alerta (`test_log_analyzer.py`).
 
 ## Servicio REST (FastAPI + Pydantic)
 
@@ -156,6 +162,7 @@ Variables de entorno configurables (con valores por defecto en `compose.yaml`):
 - `MODEL_METADATA_PATH` (default `models/model_metadata.json`)
 - `MODEL_VERSION` (default `1`)
 - `LOG_LEVEL` (default `INFO`)
+- `PREDICTION_LOG_PATH` (default `/app/monitoring/prediction_logs/predictions.jsonl`, montado en `./monitoring/prediction_logs`; vacío para desactivarlo)
 
 Comandos operativos:
 
@@ -179,23 +186,118 @@ docker compose down
 docker compose pull && docker compose up -d
 ```
 
-## Observabilidad y análisis de Data Drift
+## Monitoreo
 
-### Logging y operación
+El monitoreo tiene dos capas que responden preguntas distintas:
 
-La API emite logs en formato JSON por salida estándar incluyendo `timestamp`, `level`, `event`, `request_id`, `model_version` y tiempos de respuesta (`latency_ms` e `inference_ms`):
-- **Servicio caído**: se detecta mediante `GET /health` y el `healthcheck` de Docker (devuelve `503` si el modelo no pudo cargarse en memoria o el contenedor pasa a `unhealthy` si el proceso no responde).
-- **Errores HTTP**: cada rechazo de validación (`422`) o fallo interno (`500`/`503`) queda registrado con su `request_id` y causa.
-- **Aumento de latencia**: cada request informa `latency_ms` en los logs y en el header `X-Process-Time-Ms`.
+| Capa | Pregunta | Herramientas |
+|---|---|---|
+| Software | ¿El servicio funciona? | logs JSON, `/health`, healthcheck de Docker, `/metrics`, `monitoring/log_analyzer.py` |
+| Modelo | ¿El mundo sobre el que predice se parece al de entrenamiento? | Evidently (Data Drift y Prediction Drift), `monitoring/drift_report.py` |
 
-### Monitoreo de Data Drift con Evidently
+### Logging estructurado
 
-Para comparar los datos históricos de referencia contra el lote de producción (`data/production/customer_churn_current.csv`):
+La API emite un JSON por línea en stdout (`docker compose logs churn-api`). Cada registro tiene `timestamp`, `level`, `event` y campos según el evento:
+
+| `event` | Cuándo | Campos relevantes |
+|---|---|---|
+| `service_startup` | inicio del proceso | `model_name`, `model_version`, `run_id`, `source`, `prediction_log` |
+| `startup_error` | no se pudo cargar el modelo | `error` |
+| `http_request` | toda request | `request_id`, `method`, `path`, `status_code`, `latency_ms` |
+| `inference_prediction` | predicción exitosa | `request_id`, `prediction`, `probability`, `risk_level`, `model_version`, `inference_ms` |
+| `validation_error` | payload rechazado (422) | `request_id`, `error_count` |
+| `inference_error` / `unhandled_exception` | fallo interno (500) | `request_id`, `error` |
+| `model_unavailable` | request con modelo no cargado (503) | `request_id` |
+| `service_shutdown` | detención | — |
+
+El `request_id` se toma del header `X-Request-ID` o se genera, y se devuelve en la respuesta. Así se puede seguir una request de punta a punta y, más adelante, cruzar predicciones con la etiqueta real.
+
+### Health check
+
+`GET /health` devuelve `200` con la versión del modelo si el servicio puede predecir, y `503` si el modelo no está en memoria. Docker lo consulta cada 30 s: tras 3 fallos el contenedor pasa a `unhealthy` (visible en `docker compose ps`).
+
+### Métricas operativas: `GET /metrics`
+
+Contadores en memoria desde el arranque del proceso (se reinician con el contenedor):
 
 ```bash
-python -m monitoring.drift_report
+curl -s http://localhost:8000/metrics
 ```
 
-Esto genera el reporte interactivo en `monitoring/reports/data_drift_report.html` y el resumen en `monitoring/reports/data_drift_summary.json`.
+```json
+{
+  "model_loaded": true,
+  "model_version": "1",
+  "uptime_seconds": 3.8,
+  "requests": {"total": 501, "by_status_code": {"200": 490, "422": 11},
+               "client_errors_4xx": 11, "server_errors_5xx": 0, "error_rate_5xx": 0.0},
+  "predict_latency_ms": {"window_size": 500, "p50": 4.36, "p95": 6.33, "p99": 8.34, "max": 52.03},
+  "predictions": {"total": 489, "by_class": {"No": 153, "Yes": 336},
+                  "by_risk_level": {"LOW": 68, "MEDIUM": 129, "HIGH": 292},
+                  "churn_rate": 0.6871, "mean_probability": 0.6355}
+}
+```
 
-El análisis detallado de las 11 variables con drift (`MonthlyCharges`, `tenure`, `TotalCharges`, `Contract`, `InternetService`, etc.), su efecto sobre las predicciones del modelo y la justificación de por qué no se debe disparar un reentrenamiento automático se encuentran en `monitoring/DRIFT_ANALYSIS.md`.
+La latencia se calcula sobre las últimas 1000 requests a `/predict`. Los health checks se excluyen para no diluir los percentiles.
+
+### Cómo se detecta cada problema
+
+| Problema | Señal | Dónde mirar |
+|---|---|---|
+| Servicio caído | `/health` no responde o da `503`; contenedor `unhealthy`; eventos `startup_error` | `docker compose ps`, `curl /health`, logs |
+| Reinicios | más de un `service_startup` en el período; `uptime_seconds` bajo | `log_analyzer`, `/metrics` |
+| Errores HTTP | aumento de `5xx` (`inference_error`, `unhandled_exception`) o de `422` (cliente que envía datos con otro formato) | `/metrics`, `log_analyzer` |
+| Aumento de latencia | `p95` de `/predict` por encima del umbral; header `X-Process-Time-Ms` | `/metrics`, `log_analyzer` |
+| Cambio en las salidas del modelo | `churn_rate` y `mean_probability` lejos de la referencia (39.5% y 0.42) | `/metrics`, `drift_report` |
+
+### Análisis de logs y alertas
+
+`monitoring/log_analyzer.py` resume los logs del servicio y evalúa reglas de alerta. Si alguna se dispara, termina con código `1`, así que se puede programar con cron:
+
+```bash
+docker compose logs --no-log-prefix churn-api | python -m monitoring.log_analyzer
+python -m monitoring.log_analyzer --input service.log --max-p95-ms 200 --output monitoring/reports/service_health.json
+```
+
+| Regla | Umbral por defecto | Nivel |
+|---|---|---|
+| Eventos `startup_error`, `model_unavailable`, `unhandled_exception` | cualquiera | CRITICAL |
+| Tasa de respuestas `5xx` | > 1% | CRITICAL |
+| Latencia p95 de `/predict` | > 250 ms | WARNING |
+| Requests rechazadas por contrato (`422`) | > 20% | WARNING |
+| Más de un `service_startup` | > 1 | WARNING |
+| Más de una versión de modelo en el período | > 1 | INFO |
+
+### Monitoreo del modelo: Data Drift y Prediction Drift con Evidently
+
+```bash
+# Referencia histórica vs. lote de producción entregado por la cátedra
+python -m monitoring.drift_report
+
+# Referencia histórica vs. predicciones realmente servidas por la API
+python -m monitoring.drift_report --current monitoring/prediction_logs/predictions.jsonl
+```
+
+Genera en `monitoring/reports/`:
+- `data_drift_report.html`: `DataDriftPreset` sobre las 19 features de entrada.
+- `prediction_drift_report.html`: `ColumnDriftMetric` sobre `predicted_probability` y `predicted_churn`.
+- `data_drift_summary.json`: resumen con variables con drift, scores, distribuciones y salidas del modelo.
+
+El lote de producción no tiene `Churn`, así que no se puede medir la degradación de performance (recall, ROC-AUC). El Prediction Drift funciona como señal adelantada mientras no llegan las etiquetas. El análisis completo (variables con drift, magnitud, impacto y acción propuesta) está en [`monitoring/DRIFT_ANALYSIS.md`](monitoring/DRIFT_ANALYSIS.md).
+
+### Demo de punta a punta
+
+```bash
+docker compose up -d --build
+python -m monitoring.simulate_traffic --url http://localhost:8000 --n 500 --invalid-share 0.03
+curl -s http://localhost:8000/metrics
+docker compose logs --no-log-prefix churn-api | python -m monitoring.log_analyzer
+python -m monitoring.drift_report --current monitoring/prediction_logs/predictions.jsonl
+```
+
+### Limitaciones conocidas
+
+- Las métricas de `/metrics` viven en memoria: se pierden al reiniciar y no se agregan entre réplicas. En un entorno real se exportarían a Prometheus o similar.
+- Las alertas se evalúan bajo demanda (o por cron) sobre los logs. No hay notificaciones push.
+- Sin etiquetas reales del período de producción no se puede medir la performance. El cruce de predicciones con bajas reales usando `request_id` queda como paso operativo.
+- Los umbrales de drift son los por defecto de Evidently (Wasserstein normalizado y Jensen-Shannon ≥ 0.10; dataset drift si ≥ 50% de las columnas). Con lotes chicos el resultado es más ruidoso.

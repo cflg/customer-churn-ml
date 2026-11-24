@@ -2,6 +2,8 @@
   "model_name": "customer-churn-classifier",
   "model_version": "1",
   "run_id": "d8ce42b0f1dc4891bfa8e4267b840f0b",
+  "reference_path": "/home/cflg/Documents/ISTEA/Laboratorio de Mineria de Datos/customer-churn-ml/data/raw/customer_churn_historical.csv",
+  "current_path": "/home/cflg/Documents/ISTEA/Laboratorio de Mineria de Datos/customer-churn-ml/data/production/customer_churn_current.csv",
   "evidently": {
     "html_report": "monitoring/reports/data_drift_report.html",
     "dataset_drift": true,
@@ -64,6 +66,24 @@
         "drift_score": 0.112264
       }
     ]
+  },
+  "prediction_drift": {
+    "html_report": "monitoring/reports/prediction_drift_report.html",
+    "prediction_drift": true,
+    "columns": {
+      "predicted_probability": {
+        "stattest_name": "Wasserstein distance (normed)",
+        "stattest_threshold": 0.1,
+        "drift_score": 0.764216,
+        "drift_detected": true
+      },
+      "predicted_churn": {
+        "stattest_name": "Jensen-Shannon distance",
+        "stattest_threshold": 0.1,
+        "drift_score": 0.216667,
+        "drift_detected": true
+      }
+    }
   },
   "distributions": {
     "reference_rows": 7043,

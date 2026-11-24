@@ -11,14 +11,18 @@ from fastapi.responses import JSONResponse
 from app.inference import predict_single
 from app.logging_config import get_logger, log_event
 from app.model_loader import ModelArtifact, load_model_artifact
+from app.monitoring import PredictionLogger, ServiceMetrics
 from app.schemas import HealthResponse, PredictionRequest, PredictionResponse
 
 logger = get_logger("churn_service")
+metrics = ServiceMetrics()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Carga el modelo una única vez al iniciar el proceso y registra eventos."""
+    metrics.reset()
+    app.state.prediction_logger = PredictionLogger.from_env()
     try:
         artifact = load_model_artifact()
         app.state.model_artifact = artifact
@@ -31,6 +35,7 @@ async def lifespan(app: FastAPI):
             model_version=artifact.model_version,
             run_id=artifact.run_id,
             source=artifact.source,
+            prediction_log=str(app.state.prediction_logger.path or "disabled"),
         )
     except Exception as exc:
         app.state.model_artifact = None
@@ -73,6 +78,7 @@ async def request_context_middleware(request: Request, call_next):
         response = await call_next(request)
     except Exception as exc:
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        metrics.record_request(request.url.path, 500, latency_ms)
         log_event(
             logger,
             logging.ERROR,
@@ -90,6 +96,7 @@ async def request_context_middleware(request: Request, call_next):
     request.state.latency_ms = latency_ms
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time-Ms"] = str(latency_ms)
+    metrics.record_request(request.url.path, response.status_code, latency_ms)
 
     log_event(
         logger,
@@ -208,4 +215,54 @@ def predict(
         run_id=artifact.run_id,
         inference_ms=inference_ms,
     )
+    metrics.record_prediction(
+        result["prediction"], result["probability"], result["risk_level"]
+    )
+    _log_prediction_for_monitoring(request, payload, result, artifact)
     return PredictionResponse(**result)
+
+
+def _log_prediction_for_monitoring(
+    request: Request,
+    payload: PredictionRequest,
+    result: dict,
+    artifact: ModelArtifact,
+) -> None:
+    """Persiste features y salida para análisis de drift; nunca rompe la respuesta."""
+    prediction_logger: PredictionLogger | None = getattr(
+        request.app.state, "prediction_logger", None
+    )
+    if prediction_logger is None or not prediction_logger.enabled:
+        return
+    try:
+        prediction_logger.log(
+            request_id=result["request_id"],
+            model_version=artifact.model_version,
+            features=payload.model_dump(),
+            result=result,
+        )
+    except OSError as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "No se pudo registrar la predicción para monitoreo",
+            event="prediction_log_error",
+            request_id=result["request_id"],
+            error=str(exc),
+        )
+
+
+@app.get("/metrics", tags=["Operación"])
+def service_metrics(request: Request) -> dict:
+    """Métricas operativas acumuladas desde el inicio del proceso.
+
+    Incluye disponibilidad (uptime), volumen y errores HTTP por código, latencia
+    de /predict (p50/p95/p99) y distribución de las predicciones servidas.
+    """
+    artifact: ModelArtifact | None = getattr(request.app.state, "model_artifact", None)
+    return {
+        "model_loaded": artifact is not None,
+        "model_name": artifact.model_name if artifact else None,
+        "model_version": artifact.model_version if artifact else None,
+        **metrics.snapshot(),
+    }

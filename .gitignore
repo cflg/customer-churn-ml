@@ -9,3 +9,4 @@ __pycache__/
 .pytest_cache/
 predictions.csv
 monitoring/reports/*.html
+monitoring/prediction_logs/*.jsonl
