@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: customer-churn-ml:entrega-2
+    image: ghcr.io/cflg/customer-churn-ml:${IMAGE_TAG:-v1.0.0}
     container_name: customer-churn-api
     ports:
       - "${PORT:-8000}:8000"

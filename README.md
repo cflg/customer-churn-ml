@@ -8,6 +8,8 @@ Predicción de churn de clientes de telecomunicaciones. Parte de un flujo reprod
 
 ```
 customer-churn-ml/
+├── .github/workflows/
+│   └── ci-cd.yml            # CI/CD: pytest gate, docker build y push a GHCR
 ├── app/
 │   ├── main.py              # FastAPI, endpoints /health y /predict, middleware de logs
 │   ├── schemas.py           # contratos de entrada y salida con Pydantic
@@ -46,7 +48,7 @@ customer-churn-ml/
 ## Setup local
 
 ```bash
-git clone <url-del-repo>
+git clone https://github.com/cflg/customer-churn-ml.git
 cd customer-churn-ml
 python3.12 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
@@ -54,7 +56,7 @@ pip install -r requirements.txt
 
 ## Datos (DVC + DagsHub)
 
-Los CSV no se suben a git. Se versionan con DVC contra un remote en DagsHub:
+Los CSV no se suben a git. Se versionan con DVC contra un remote en DagsHub ([dagshub.com/cflg/customer-churn-ml](https://dagshub.com/cflg/customer-churn-ml)):
 
 ```bash
 dvc pull
@@ -157,6 +159,7 @@ Si la entrada es inválida (por ejemplo `examples/predict_request_invalid.json`)
 ## Docker y Docker Compose (Runbook)
 
 Variables de entorno configurables (con valores por defecto en `compose.yaml`):
+- `IMAGE_TAG` (default `v1.0.0`, tag explícito de la imagen en GHCR)
 - `PORT` (default `8000`)
 - `MODEL_PATH` (default `models/churn_pipeline.joblib`)
 - `MODEL_METADATA_PATH` (default `models/model_metadata.json`)
@@ -167,8 +170,8 @@ Variables de entorno configurables (con valores por defecto en `compose.yaml`):
 Comandos operativos:
 
 ```bash
-# Construir imagen
-docker build -t customer-churn-ml:entrega-2 .
+# Construir imagen localmente
+docker build -t ghcr.io/cflg/customer-churn-ml:v1.0.0 .
 
 # Levantar el servicio en segundo plano
 docker compose up -d
@@ -182,7 +185,43 @@ docker compose logs -f churn-api
 # Detener el servicio
 docker compose down
 
-# Actualizar imagen y reiniciar
+# Actualizar imagen desde GHCR y reiniciar
+docker compose pull && docker compose up -d
+```
+
+## CI/CD y publicación en GHCR
+
+El workflow [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) se dispara en cada `push` o `pull_request` sobre `master` y al publicar tags semánticos (`v*.*.*`):
+
+1. **Job `test` (gate de calidad)**: hace `checkout`, instala Python 3.12 y `requirements.txt`, y ejecuta `pytest -v`. Si falla algún test, el pipeline se detiene y no construye ni publica la imagen.
+2. **Job `build-and-push`** (`needs: test`): construye la imagen con `Dockerfile` y, salvo en pull requests, se autentica en `ghcr.io` usando `GITHUB_TOKEN` y publica la imagen en `ghcr.io/cflg/customer-churn-ml`.
+3. **Versionado explícito**: cada build genera el tag inmutable `sha-<commit>` y, al crear un release/tag Git (por ejemplo `v1.0.0`), publica el tag explícito `ghcr.io/cflg/customer-churn-ml:v1.0.0`. No se depende de `latest`.
+
+## Deployment en host Linux
+
+El despliegue en un servidor Linux con Docker Engine y Docker Compose no requiere compilar código ni clonar el dataset en el host: alcanza con `compose.yaml` y acceso a GHCR.
+
+```bash
+# 1. Autenticación en GitHub Container Registry (si el paquete es privado)
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <usuario_github> --password-stdin
+
+# 2. Definir la versión explícita a desplegar y descargar la imagen
+export IMAGE_TAG=v1.0.0
+docker compose pull
+
+# 3. Levantar el servicio en segundo plano
+docker compose up -d
+
+# 4. Verificar estado, health check y logs
+docker compose ps
+curl -s http://localhost:8000/health
+docker compose logs --tail=50 churn-api
+```
+
+Para actualizar a una nueva versión (por ejemplo `v1.0.1`):
+
+```bash
+export IMAGE_TAG=v1.0.1
 docker compose pull && docker compose up -d
 ```
 
