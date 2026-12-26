@@ -11,7 +11,6 @@ services:
       MODEL_PATH: ${MODEL_PATH:-models/churn_pipeline.joblib}
       MODEL_METADATA_PATH: ${MODEL_METADATA_PATH:-models/model_metadata.json}
       MODEL_NAME: ${MODEL_NAME:-customer-churn-classifier}
-      MODEL_VERSION: ${MODEL_VERSION:-1}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Log JSONL de predicciones servidas, insumo para el análisis de drift.
       # Dejar vacío (PREDICTION_LOG_PATH=) para desactivarlo.

@@ -4,6 +4,7 @@ scikit-learn==1.5.1
 joblib==1.4.2
 mlflow==2.15.1
 dvc==3.55.2
+pathspec==0.12.1
 dagshub==0.3.35
 fastapi==0.115.5
 pydantic==2.10.2

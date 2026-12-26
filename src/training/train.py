@@ -107,7 +107,7 @@ def main():
         mlflow.log_metrics({k: v for k, v in metrics.items() if isinstance(v, (int, float))})
 
         registered_name = MODEL_REGISTRY_NAME if args.register else None
-        mlflow.sklearn.log_model(
+        model_info = mlflow.sklearn.log_model(
             pipeline,
             artifact_path="model",
             registered_model_name=registered_name,
@@ -121,7 +121,7 @@ def main():
             joblib.dump(pipeline, artifact_file)
             metadata = {
                 "model_name": MODEL_REGISTRY_NAME,
-                "model_version": "1",
+                "model_version": str(model_info.registered_model_version),
                 "run_id": run_id,
                 "run_name": args.run_name or args.model,
                 "algorithm": type(pipeline.named_steps["model"]).__name__,

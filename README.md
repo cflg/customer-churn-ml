@@ -163,7 +163,6 @@ Variables de entorno configurables (con valores por defecto en `compose.yaml`):
 - `PORT` (default `8000`)
 - `MODEL_PATH` (default `models/churn_pipeline.joblib`)
 - `MODEL_METADATA_PATH` (default `models/model_metadata.json`)
-- `MODEL_VERSION` (default `1`)
 - `LOG_LEVEL` (default `INFO`)
 - `PREDICTION_LOG_PATH` (default `/app/monitoring/prediction_logs/predictions.jsonl`, montado en `./monitoring/prediction_logs`; vacío para desactivarlo)
 
