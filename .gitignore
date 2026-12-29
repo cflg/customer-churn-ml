@@ -10,3 +10,4 @@ __pycache__/
 predictions.csv
 monitoring/reports/*.html
 monitoring/prediction_logs/*.jsonl
+.dvc/config.local
