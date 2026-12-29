@@ -1,0 +1,31 @@
+groups:
+  - name: churn-api
+    rules:
+      # Serie precalculada: el dashboard y la alerta usan el mismo número.
+      - record: churn:predicted_rate:5m
+        expr: |
+          sum(increase(churn_predictions_total{prediction="Yes"}[5m]))
+          / (sum(increase(churn_predictions_total[5m])) > 0)
+
+      - alert: LatenciaPredictAlta
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket{path="/predict"}[5m]))
+          ) > 0.2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latencia p95 de /predict en {{ $value | humanizeDuration }} (umbral: 200 ms)"
+
+      # Al menos 100 predicciones en la ventana: con pocas, la tasa es ruido.
+      - alert: PredictionDriftChurn
+        expr: |
+          churn:predicted_rate:5m > scalar(max(churn_reference_rate)) + 0.20
+          and sum(increase(churn_predictions_total[5m])) >= 100
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Tasa de churn predicha en {{ $value | humanizePercentage }}, más de 20 puntos sobre la referencia"
+          action: "Correr monitoring.drift_report sobre el log de predicciones para ver qué variables cambiaron"

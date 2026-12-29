@@ -39,6 +39,12 @@ jobs:
       - name: Run automated tests
         run: pytest -v
 
+      - name: Test Prometheus alert rules
+        run: >
+          docker run --rm --entrypoint promtool
+          -v "$PWD/monitoring/prometheus:/p:ro" -w /p
+          prom/prometheus:v3.17.0 test rules alerts_test.yml
+
   build-and-push:
     name: Build Docker image and push to GHCR
     needs: test

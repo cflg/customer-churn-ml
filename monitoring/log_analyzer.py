@@ -23,8 +23,12 @@ import sys
 from typing import Any, Iterable
 
 DEFAULT_MAX_ERROR_RATE_5XX = 0.01  # 1% de respuestas 5xx
-DEFAULT_MAX_P95_MS = 250.0  # latencia p95 de /predict en milisegundos
+DEFAULT_MAX_P95_MS = 200.0  # p95 de /predict en ms; mismo umbral que alerts.yml
 DEFAULT_MAX_VALIDATION_RATE = 0.20  # 20% de requests rechazadas por contrato
+
+# Consultas automáticas (healthcheck de Docker): contarlas diluye la tasa de error.
+# Un /health con 503 igual se detecta por el evento `model_unavailable`.
+OPERATIONAL_PATHS = frozenset({"/health", "/metrics"})
 
 CRITICAL_EVENTS = ("startup_error", "model_unavailable", "unhandled_exception")
 
@@ -64,7 +68,11 @@ def _percentile(values: list[float], pct: float) -> float:
 def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Resume disponibilidad, errores, latencia y salidas del modelo."""
     events = Counter(r["event"] for r in records)
-    http = [r for r in records if r["event"] == "http_request"]
+    http = [
+        r
+        for r in records
+        if r["event"] == "http_request" and r.get("path") not in OPERATIONAL_PATHS
+    ]
     status = Counter(str(r.get("status_code")) for r in http)
     predict_latencies = [
         float(r["latency_ms"])
