@@ -23,6 +23,7 @@ class ModelArtifact:
     model_version: str
     run_id: str
     source: str
+    reference_churn_rate: float | None = None
 
 
 def load_model_artifact(
@@ -60,6 +61,7 @@ def load_model_artifact(
         "MODEL_VERSION", str(metadata.get("model_version", "1"))
     )
     meta_run_id = metadata.get("run_id", "unknown")
+    reference_churn_rate = metadata.get("reference_churn_rate")
 
     if resolved_uri or resolved_run_id:
         pipeline = load_model(run_id=resolved_run_id, model_uri=resolved_uri)
@@ -70,6 +72,7 @@ def load_model_artifact(
             model_version=model_version,
             run_id=resolved_run_id or meta_run_id,
             source=source,
+            reference_churn_rate=reference_churn_rate,
         )
 
     if not resolved_model_path.exists():
@@ -84,4 +87,5 @@ def load_model_artifact(
         model_version=model_version,
         run_id=meta_run_id,
         source=str(resolved_model_path),
+        reference_churn_rate=reference_churn_rate,
     )

@@ -119,6 +119,9 @@ def main():
             models_dir.mkdir(parents=True, exist_ok=True)
             artifact_file = models_dir / "churn_pipeline.joblib"
             joblib.dump(pipeline, artifact_file)
+            # Tasa de churn que predice sobre todo el histórico: es la referencia
+            # contra la que Prometheus compara las predicciones en producción.
+            reference_pred = pipeline.predict(pd.concat([X_train, X_test]))
             metadata = {
                 "model_name": MODEL_REGISTRY_NAME,
                 "model_version": str(model_info.registered_model_version),
@@ -126,6 +129,9 @@ def main():
                 "run_name": args.run_name or args.model,
                 "algorithm": type(pipeline.named_steps["model"]).__name__,
                 "artifact_path": "models/churn_pipeline.joblib",
+                "reference_churn_rate": round(
+                    float((reference_pred == "Yes").mean()), 4
+                ),
                 "metrics": {
                     k: round(float(v), 4)
                     for k, v in metrics.items()

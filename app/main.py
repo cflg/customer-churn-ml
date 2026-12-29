@@ -6,8 +6,10 @@ import uuid
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
+from app import prometheus
 from app.inference import predict_single
 from app.logging_config import get_logger, log_event
 from app.model_loader import ModelArtifact, load_model_artifact
@@ -26,6 +28,9 @@ async def lifespan(app: FastAPI):
     try:
         artifact = load_model_artifact()
         app.state.model_artifact = artifact
+        prometheus.set_model(
+            artifact.model_name, artifact.model_version, artifact.reference_churn_rate
+        )
         log_event(
             logger,
             logging.INFO,
@@ -39,6 +44,7 @@ async def lifespan(app: FastAPI):
         )
     except Exception as exc:
         app.state.model_artifact = None
+        prometheus.set_model(None, None, None)
         log_event(
             logger,
             logging.ERROR,
@@ -67,9 +73,18 @@ app = FastAPI(
 )
 
 
+def _route_path(request: Request) -> str | None:
+    """Ruta declarada que atendió la request; None si no coincidió con ninguna."""
+    return getattr(request.scope.get("route"), "path", None)
+
+
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
     """Asigna request_id, mide latencia de procesamiento y registra cada solicitud."""
+    if request.url.path == prometheus.PROMETHEUS_PATH:
+        # Scrape cada 15 s: no debe llenar los logs ni contar como tráfico.
+        return await call_next(request)
+
     request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     request.state.request_id = request_id
     start_time = time.perf_counter()
@@ -79,6 +94,9 @@ async def request_context_middleware(request: Request, call_next):
     except Exception as exc:
         latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
         metrics.record_request(request.url.path, 500, latency_ms)
+        prometheus.observe_request(
+            request.method, request.url.path, _route_path(request), 500, latency_ms
+        )
         log_event(
             logger,
             logging.ERROR,
@@ -97,6 +115,13 @@ async def request_context_middleware(request: Request, call_next):
     response.headers["X-Request-ID"] = request_id
     response.headers["X-Process-Time-Ms"] = str(latency_ms)
     metrics.record_request(request.url.path, response.status_code, latency_ms)
+    prometheus.observe_request(
+        request.method,
+        request.url.path,
+        _route_path(request),
+        response.status_code,
+        latency_ms,
+    )
 
     log_event(
         logger,
@@ -218,6 +243,9 @@ def predict(
     metrics.record_prediction(
         result["prediction"], result["probability"], result["risk_level"]
     )
+    prometheus.observe_prediction(
+        result["prediction"], result["probability"], result["risk_level"]
+    )
     _log_prediction_for_monitoring(request, payload, result, artifact)
     return PredictionResponse(**result)
 
@@ -266,3 +294,9 @@ def service_metrics(request: Request) -> dict:
         "model_version": artifact.model_version if artifact else None,
         **metrics.snapshot(),
     }
+
+
+@app.get(prometheus.PROMETHEUS_PATH, tags=["Operación"], response_class=Response)
+def prometheus_metrics() -> Response:
+    """Las mismas señales en formato Prometheus, para el scrape cada 15 s."""
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

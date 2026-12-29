@@ -9,6 +9,7 @@ dagshub==0.3.35
 fastapi==0.115.5
 pydantic==2.10.2
 uvicorn[standard]==0.32.1
+prometheus-client==0.27.0
 pytest==8.3.3
 httpx>=0.23.0,<0.28.0
 evidently==0.6.7
