@@ -1,0 +1,82 @@
+# promtool test rules alerts_test.yml
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: churn predicho 70 % con volumen suficiente dispara
+    interval: 15s
+    input_series:
+      - series: 'churn_predictions_total{prediction="Yes", risk_level="HIGH"}'
+        values: "0+7x60"
+      - series: 'churn_predictions_total{prediction="No", risk_level="LOW"}'
+        values: "0+3x60"
+      - series: churn_reference_rate
+        values: "0.3954x60"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PredictionDriftChurn
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: PredictionDriftChurn
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "Tasa de churn predicha en 70%, más de 20 puntos sobre la referencia"
+              action: "Correr monitoring.drift_report sobre el log de predicciones para ver qué variables cambiaron"
+
+  - name: la tasa normal no dispara
+    interval: 15s
+    input_series:
+      - series: 'churn_predictions_total{prediction="Yes", risk_level="HIGH"}'
+        values: "0+4x60"
+      - series: 'churn_predictions_total{prediction="No", risk_level="LOW"}'
+        values: "0+6x60"
+      - series: churn_reference_rate
+        values: "0.3954x60"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PredictionDriftChurn
+        exp_alerts: []
+
+  - name: 100 % de churn con pocas predicciones no dispara
+    interval: 15s
+    input_series:
+      - series: 'churn_predictions_total{prediction="Yes", risk_level="HIGH"}'
+        values: "0+1x60"
+      - series: churn_reference_rate
+        values: "0.3954x60"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: PredictionDriftChurn
+        exp_alerts: []
+
+  - name: p95 mayor a 200 ms dispara
+    interval: 15s
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{path="/predict", le="0.2"}'
+        values: "0+5x60"
+      - series: 'http_request_duration_seconds_bucket{path="/predict", le="0.5"}'
+        values: "0+10x60"
+      - series: 'http_request_duration_seconds_bucket{path="/predict", le="+Inf"}'
+        values: "0+10x60"
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="LatenciaPredictAlta", alertstate="firing"})
+        eval_time: 10m
+        exp_samples:
+          - labels: "{}"
+            value: 1
+
+  - name: p95 rápido no dispara
+    interval: 15s
+    input_series:
+      - series: 'http_request_duration_seconds_bucket{path="/predict", le="0.01"}'
+        values: "0+10x60"
+      - series: 'http_request_duration_seconds_bucket{path="/predict", le="+Inf"}'
+        values: "0+10x60"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LatenciaPredictAlta
+        exp_alerts: []

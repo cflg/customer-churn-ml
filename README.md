@@ -2,7 +2,7 @@
 
 Proyecto integrador de Laboratorio de Minería de Datos (ISTEA).
 
-Predicción de churn de clientes de telecomunicaciones. Parte de un flujo reproducible de entrenamiento (DVC + MLflow + scikit-learn Pipeline) y lo expone como servicio REST con FastAPI y Pydantic, testeado con pytest, empaquetado con Docker / Docker Compose y monitoreado con logging estructurado y Evidently.
+Predicción de churn de clientes de telecomunicaciones. Parte de un flujo reproducible de entrenamiento (DVC + MLflow + scikit-learn Pipeline) y lo expone como servicio REST con FastAPI y Pydantic, testeado con pytest, empaquetado con Docker / Docker Compose y monitoreado con logging estructurado, Prometheus, Grafana y Evidently.
 
 ## Estructura
 
@@ -16,7 +16,8 @@ customer-churn-ml/
 │   ├── model_loader.py      # carga del artefacto y metadata del modelo
 │   ├── inference.py         # armado de DataFrame y ejecución del pipeline
 │   ├── logging_config.py    # formato JSON para logs operativos y de inferencia
-│   └── monitoring.py        # métricas en memoria (/metrics) y log JSONL de predicciones
+│   ├── monitoring.py        # métricas en memoria (/metrics) y log JSONL de predicciones
+│   └── prometheus.py        # métricas en formato Prometheus (/metrics/prometheus)
 ├── data/                    # raw, processed y production (no se suben CSV a git)
 ├── examples/                # payloads de prueba válido e inválido para /predict
 ├── models/
@@ -26,6 +27,8 @@ customer-churn-ml/
 │   ├── drift_report.py      # Data Drift + Prediction Drift con Evidently
 │   ├── log_analyzer.py      # resumen de logs y alertas (errores, latencia, reinicios)
 │   ├── simulate_traffic.py  # envía el lote de producción a /predict
+│   ├── prometheus/          # scrape, reglas de alerta y sus tests
+│   ├── grafana/             # fuente de datos y dashboard provisionados
 │   ├── DRIFT_ANALYSIS.md    # análisis de variables con drift e impacto en el modelo
 │   ├── prediction_logs/     # JSONL de predicciones servidas (no se versiona)
 │   └── reports/
@@ -106,6 +109,7 @@ La suite en `tests/` cubre:
 - Preparación de datos, lectura del log JSONL y Prediction Drift (`test_monitoring.py`).
 - Endpoint `/metrics`, contadores de errores/latencia y log de predicciones (`test_service_metrics.py`).
 - Parseo de logs y reglas de alerta (`test_log_analyzer.py`).
+- Métricas Prometheus y coherencia con las alertas y el dashboard (`test_prometheus.py`).
 
 ## Servicio REST (FastAPI + Pydantic)
 
@@ -163,9 +167,9 @@ Variables de entorno configurables (con valores por defecto en `compose.yaml`):
 - `PORT` (default `8000`)
 - `MODEL_PATH` (default `models/churn_pipeline.joblib`)
 - `MODEL_METADATA_PATH` (default `models/model_metadata.json`)
-- `MODEL_VERSION` (default `1`)
 - `LOG_LEVEL` (default `INFO`)
 - `PREDICTION_LOG_PATH` (default `/app/monitoring/prediction_logs/predictions.jsonl`, montado en `./monitoring/prediction_logs`; vacío para desactivarlo)
+- `PROMETHEUS_PORT` (default `9090`), `GRAFANA_PORT` (default `3000`) y `GRAFANA_ADMIN_PASSWORD` (default `admin`), solo con el perfil `observability`
 
 Comandos operativos:
 
@@ -227,12 +231,12 @@ docker compose pull && docker compose up -d
 
 ## Monitoreo
 
-El monitoreo tiene dos capas que responden preguntas distintas:
+El monitoreo tiene dos capas que responden preguntas distintas. Prometheus y Grafana dan el historial y las alertas de ambas:
 
 | Capa | Pregunta | Herramientas |
 |---|---|---|
-| Software | ¿El servicio funciona? | logs JSON, `/health`, healthcheck de Docker, `/metrics`, `monitoring/log_analyzer.py` |
-| Modelo | ¿El mundo sobre el que predice se parece al de entrenamiento? | Evidently (Data Drift y Prediction Drift), `monitoring/drift_report.py` |
+| Software | ¿El servicio funciona? | logs JSON, `/health`, healthcheck de Docker, `/metrics`, Prometheus y Grafana, `monitoring/log_analyzer.py` |
+| Modelo | ¿El mundo sobre el que predice se parece al de entrenamiento? | tasa de churn predicha en Grafana; Evidently (Data Drift y Prediction Drift), `monitoring/drift_report.py` |
 
 ### Logging estructurado
 
@@ -279,6 +283,53 @@ curl -s http://localhost:8000/metrics
 
 La latencia se calcula sobre las últimas 1000 requests a `/predict`. Los health checks se excluyen para no diluir los percentiles.
 
+### Observabilidad: Prometheus y Grafana
+
+Prometheus consulta `GET /metrics/prometheus` cada 15 s y guarda 15 días de historial. Grafana levanta con la fuente de datos y el dashboard ya cargados desde el repo.
+
+```bash
+IMAGE_TAG=dev docker compose --profile observability up -d --build
+python -m monitoring.simulate_traffic --input data/raw/customer_churn_historical.csv --n 750 --rate 5
+python -m monitoring.simulate_traffic --n 2500 --rate 10
+docker compose --profile observability down   # agregar -v para borrar el historial
+```
+
+- Dashboard: `http://localhost:3000` (se ve sin login; para editarlo, usuario `admin`)
+- Alertas: `http://localhost:9090/alerts`
+
+Los dos puertos escuchan solo en `localhost`. Sin el perfil, `docker compose up -d` levanta únicamente la API. `--build` hace falta porque la imagen publicada `v1.0.0` es anterior a este endpoint.
+
+![Dashboard de Grafana durante la demo](docs/img/grafana-dashboard.png)
+
+La captura es de la demo de arriba: primero clientes históricos, después el lote de producción. La franja roja marca desde cuándo está activa la alerta.
+
+| Métrica | Tipo | Para qué |
+|---|---|---|
+| `http_requests_total{method, path, status}` | contador | tráfico y errores |
+| `http_request_duration_seconds{path}` | histograma | latencia p95 y p99 |
+| `churn_predictions_total{prediction, risk_level}` | contador | tasa de churn predicha y niveles de riesgo |
+| `churn_predicted_probability` | histograma | distribución de la probabilidad predicha |
+| `churn_reference_rate` | gauge | referencia de la alerta de drift, leída de `model_metadata.json` |
+| `churn_model_loaded`, `churn_model_info{name, version}` | gauge | modelo activo |
+
+`/health`, `/metrics` y el propio scrape no se cuentan: diluirían el tráfico y la tasa de error. Las URLs inexistentes comparten la etiqueta `unmatched`, para no crear una serie por cada dirección inventada.
+
+| Alerta | Condición, sostenida 2 minutos |
+|---|---|
+| `LatenciaPredictAlta` | p95 de `/predict` > 200 ms |
+| `PredictionDriftChurn` | tasa de churn predicha en 5 minutos más de 20 puntos sobre la referencia (39.5%), con al menos 100 predicciones |
+
+La referencia se recalcula en `train.py --register`, así que acompaña a cada modelo. La ventana de 5 minutos está pensada para la demo: con menos tráfico hay que alargarla o no se llega a las 100 predicciones.
+
+**Cómo se usa junto con Evidently:** la alerta avisa que cambiaron las predicciones; `monitoring.drift_report` sobre el log de predicciones muestra qué variables lo explican.
+
+Las reglas tienen tests propios:
+
+```bash
+docker run --rm --entrypoint promtool -v "$PWD/monitoring/prometheus:/p:ro,z" -w /p \
+  prom/prometheus:v3.17.0 test rules alerts_test.yml
+```
+
 ### Cómo se detecta cada problema
 
 | Problema | Señal | Dónde mirar |
@@ -286,8 +337,8 @@ La latencia se calcula sobre las últimas 1000 requests a `/predict`. Los health
 | Servicio caído | `/health` no responde o da `503`; contenedor `unhealthy`; eventos `startup_error` | `docker compose ps`, `curl /health`, logs |
 | Reinicios | más de un `service_startup` en el período; `uptime_seconds` bajo | `log_analyzer`, `/metrics` |
 | Errores HTTP | aumento de `5xx` (`inference_error`, `unhandled_exception`) o de `422` (cliente que envía datos con otro formato) | `/metrics`, `log_analyzer` |
-| Aumento de latencia | `p95` de `/predict` por encima del umbral; header `X-Process-Time-Ms` | `/metrics`, `log_analyzer` |
-| Cambio en las salidas del modelo | `churn_rate` y `mean_probability` lejos de la referencia (39.5% y 0.42) | `/metrics`, `drift_report` |
+| Aumento de latencia | `p95` de `/predict` por encima del umbral; header `X-Process-Time-Ms` | Grafana, alerta `LatenciaPredictAlta`, `log_analyzer` |
+| Cambio en las salidas del modelo | `churn_rate` y `mean_probability` lejos de la referencia (39.5% y 0.42) | Grafana, alerta `PredictionDriftChurn`, `drift_report` |
 
 ### Análisis de logs y alertas
 
@@ -295,14 +346,14 @@ La latencia se calcula sobre las últimas 1000 requests a `/predict`. Los health
 
 ```bash
 docker compose logs --no-log-prefix churn-api | python -m monitoring.log_analyzer
-python -m monitoring.log_analyzer --input service.log --max-p95-ms 200 --output monitoring/reports/service_health.json
+python -m monitoring.log_analyzer --input service.log --max-p95-ms 100 --output monitoring/reports/service_health.json
 ```
 
 | Regla | Umbral por defecto | Nivel |
 |---|---|---|
 | Eventos `startup_error`, `model_unavailable`, `unhandled_exception` | cualquiera | CRITICAL |
 | Tasa de respuestas `5xx` | > 1% | CRITICAL |
-| Latencia p95 de `/predict` | > 250 ms | WARNING |
+| Latencia p95 de `/predict` | > 200 ms | WARNING |
 | Requests rechazadas por contrato (`422`) | > 20% | WARNING |
 | Más de un `service_startup` | > 1 | WARNING |
 | Más de una versión de modelo en el período | > 1 | INFO |
@@ -336,7 +387,8 @@ python -m monitoring.drift_report --current monitoring/prediction_logs/predictio
 
 ### Limitaciones conocidas
 
-- Las métricas de `/metrics` viven en memoria: se pierden al reiniciar y no se agregan entre réplicas. En un entorno real se exportarían a Prometheus o similar.
-- Las alertas se evalúan bajo demanda (o por cron) sobre los logs. No hay notificaciones push.
+- El JSON de `/metrics` vive en memoria y se pierde al reiniciar; el historial está en Prometheus. Si la API corriera con varios workers de uvicorn, `prometheus-client` necesitaría su modo multiproceso.
+- Las alertas se ven en Prometheus y Grafana, pero no hay notificaciones push: faltaría Alertmanager.
+- La alerta de churn mide solo la salida del modelo y solo hacia arriba. No reemplaza a Evidently ni indica si el modelo acierta.
 - Sin etiquetas reales del período de producción no se puede medir la performance. El cruce de predicciones con bajas reales usando `request_id` queda como paso operativo.
 - Los umbrales de drift son los por defecto de Evidently (Wasserstein normalizado y Jensen-Shannon ≥ 0.10; dataset drift si ≥ 50% de las columnas). Con lotes chicos el resultado es más ruidoso.

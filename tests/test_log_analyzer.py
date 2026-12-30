@@ -78,3 +78,12 @@ def test_alert_on_high_validation_rate():
     summary = summarize(parse_log_lines(lines))
     alerts = evaluate_alerts(summary)
     assert any("rechazadas por contrato" in a for a in alerts)
+
+
+def test_health_checks_do_not_dilute_error_rate():
+    lines = [_line("http_request", path="/health", status_code=200, latency_ms=1.0)] * 990
+    lines += [_line("http_request", path="/predict", status_code=200, latency_ms=5.0)] * 5
+    lines += [_line("http_request", path="/predict", status_code=500, latency_ms=5.0)] * 5
+    summary = summarize(parse_log_lines(lines))
+    assert summary["requests"]["total"] == 10
+    assert summary["requests"]["error_rate_5xx"] == 0.5

@@ -5,6 +5,7 @@
   "run_name": "logreg_C1_balanced",
   "algorithm": "LogisticRegression",
   "artifact_path": "models/churn_pipeline.joblib",
+  "reference_churn_rate": 0.3954,
   "metrics": {
     "accuracy": 0.720,
     "precision": 0.480,

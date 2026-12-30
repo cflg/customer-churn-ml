@@ -8,6 +8,7 @@ analizarlos con `monitoring.log_analyzer` y `monitoring.drift_report`.
 Uso:
     python -m monitoring.simulate_traffic --url http://localhost:8000 --n 500
     python -m monitoring.simulate_traffic --invalid-share 0.05
+    python -m monitoring.simulate_traffic --n 2000 --rate 5   # tráfico sostenido
 
 Solo usa la biblioteca estándar para poder correrse desde cualquier host.
 """
@@ -81,6 +82,12 @@ def main() -> int:
         default=0.02,
         help="Proporción de payloads inválidos a enviar",
     )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=0.0,
+        help="Requests por segundo (0 = lo más rápido posible)",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--timeout", type=float, default=5.0)
     args = parser.parse_args()
@@ -92,7 +99,10 @@ def main() -> int:
 
     statuses: dict[int, int] = {}
     latencies = []
+    start = time.monotonic()
     for i, (_, row) in enumerate(sample.iterrows()):
+        if args.rate > 0:
+            time.sleep(max(0.0, start + i / args.rate - time.monotonic()))
         payload = row_to_payload(row)
         if rng.random() < args.invalid_share:
             payload = corrupt(payload, rng)
